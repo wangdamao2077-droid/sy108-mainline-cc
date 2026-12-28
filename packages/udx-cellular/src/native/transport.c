@@ -22,6 +22,11 @@ int transport_admit(struct transport *t)
 		return errorf(CELL_SYSTEM, "AT service is stopping");
 	if (t->session_dead)
 		return errorf(CELL_SYSTEM, "AT communication session ended");
+	/* transport_poison() closes fd. A closed command fd is recoverable by
+	 * transport_reopen(); it must not be mistaken for a dead CP session.
+	 */
+	if (t->fd < 0 || t->urc_fd < 0)
+		return errorf(CELL_SYSTEM, "AT channel is closed; awaiting reopen");
 	struct pollfd p[2] = {{t->fd, 0, 0}, {t->urc_fd, 0, 0}};
 	if (poll(p, 2, 0) < 0 && errno != EINTR)
 		return errorf(CELL_SYSTEM, "AT poll: %s", strerror(errno));
@@ -101,6 +106,14 @@ static int line_take(struct at_channel *channel, char *line)
 		end++;
 	consume(channel, end);
 	return 1;
+}
+
+static void reset_channel(struct at_channel *c)
+{
+	c->used = 0;
+	c->pending[0] = 0;
+	c->sms_kind[0] = 0;
+	c->sms_length = 0;
 }
 
 static void queue_event(struct transport *t, J *event)
@@ -253,7 +266,11 @@ int transport_drain(struct transport *t)
 	char *line = malloc(65537);
 	if (!line)
 		return errorf(CELL_SYSTEM, "AT buffer allocation failed");
-	double end = mono() + 1;
+	/* Registration bursts can leave a partial URC line at the command
+	 * boundary for longer than a second. A truncated line is discarded,
+	 * not a reason to permanently kill the AT channel.
+	 */
+	double end = mono() + 5;
 	int result = 0;
 	for (;;) {
 		if (read_channels(t, line)) {
@@ -266,8 +283,10 @@ int transport_drain(struct transport *t)
 		if (!t->channel.used && !t->channel.sms_kind[0])
 			break;
 		if (mono() >= end) {
-			result =
-			    transport_poison(t, "Incomplete unsolicited line at command boundary");
+			syslog(LOG_WARNING,
+			       "udx-cellular dropping incomplete line at command boundary (%zu bytes)",
+			       t->channel.used);
+			reset_channel(&t->channel);
 			break;
 		}
 		wait_io(t, 20);
@@ -368,8 +387,7 @@ static int handshake(struct transport *t)
 		while (line_take(&t->channel, line))
 			if (*line)
 				transport_sms_line(t, &t->channel, line);
-		t->channel.used = 0;
-		t->channel.pending[0] = 0;
+		reset_channel(&t->channel);
 		if (send_request(t, wire, strlen(wire), mono() + .25, line)) {
 			goto fail;
 		}
@@ -396,32 +414,43 @@ done:
 	return result;
 }
 
+/* Full AT reconnect: the kernel may have removed and re-created both wwan
+ * ports after a fault, so at0 (URC) and at1 (commands) must both be reopened
+ * and session_dead must be cleared. Guarding this with transport_admit() would
+ * make recovery impossible after an EOF.
+ */
 int transport_reopen(struct transport *t)
 {
+	if (atomic_load(&t->stopping))
+		return errorf(CELL_SYSTEM, "AT service is stopping");
 	if (t->fd >= 0) {
 		close(t->fd);
 		t->fd = -1;
 	}
-	if (transport_admit(t))
+	if (t->urc_fd >= 0) {
+		close(t->urc_fd);
+		t->urc_fd = -1;
+	}
+	if (find_wwan(t))
+		return -1;
+	t->urc_fd = open_channel(t, 0);
+	if (t->urc_fd < 0)
 		return -1;
 	t->fd = open_channel(t, 1);
-	if (t->fd < 0)
+	if (t->fd < 0) {
+		close(t->urc_fd);
+		t->urc_fd = -1;
 		return -1;
-	if (transport_admit(t))
-		return transport_poison(t, cell_error);
-	atomic_store(&t->poisoned, false);
-	memset(&t->channel, 0, sizeof(t->channel));
-	if (t->sms_input_pending) {
-		char *line = malloc(65537);
-		if (!line)
-			return errorf(CELL_SYSTEM, "SMS cancellation buffer allocation");
-		int ret = send_request(t, "\033", 1, mono() + 1, line);
-		free(line);
-		if (ret)
-			return transport_poison(t, cell_error);
-		delay_ms(100);
-		t->sms_input_pending = false;
 	}
+	t->session_dead = false;
+	atomic_store(&t->poisoned, false);
+	reset_channel(&t->channel);
+	reset_channel(&t->notifications);
+	t->wait_mode = false;
+	t->sms_input_pending = false;
+	t->consecutive_timeouts = 0;
+	json_object_array_del_idx(t->mode_events, 0,
+				  json_object_array_length(t->mode_events));
 	if (handshake(t))
 		return -1;
 	return mark(t, "owned");
@@ -443,18 +472,20 @@ int transport_init(struct transport *t)
 	}
 	memcpy(t->boot, boot, 37);
 	free(boot);
-	if (transport_admit(t) || mkdir_private(CELL_RUN))
+	if (mkdir_private(CELL_RUN))
 		return -1;
 	t->lock_fd = open("/run/udx-cpnv-warm/at-query.lock",
 			  O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (t->lock_fd < 0 || flock(t->lock_fd, LOCK_EX | LOCK_NB))
 		return errorf(CELL_SYSTEM, "AT owner is already active");
-	if (find_wwan(t))
-		return -1;
-	t->urc_fd = open_channel(t, 0);
-	if (t->urc_fd < 0)
-		return -1;
+	/* transport_reopen() resolves the modem and opens both at0/at1. */
 	return transport_reopen(t);
+}
+
+static bool readonly_query(const char *command)
+{
+	size_t n = strlen(command);
+	return n >= 4 && command[n - 1] == '?' && !strchr(command, '=');
 }
 
 static char *command_exchange(struct transport *t, const char *command, double seconds,
@@ -592,8 +623,7 @@ static char *command_exchange(struct transport *t, const char *command, double s
 			t->sms_input_pending = false;
 			response_size = 0;
 			response[0] = 0;
-			t->channel.used = 0;
-			t->channel.pending[0] = 0;
+			reset_channel(&t->channel);
 			terminals = completions = 0;
 			cmgs = false;
 			continue;
@@ -627,16 +657,40 @@ static char *command_exchange(struct transport *t, const char *command, double s
 				goto bad;
 			}
 			t->wait_mode = false;
+			t->consecutive_timeouts = 0;
 			free(line);
 			return response;
 		}
 		wait_io(t, 20);
 	}
-	transport_poison(t, pdu ? (submitted ? "AT response timed out while waiting "
-					       "for SMS confirmation; no replay"
-					     : "AT response timed out while waiting "
-					       "for SMS prompt; no replay")
-				: "AT response timed out; no command replay");
+	if (!pdu && readonly_query(command) && t->consecutive_timeouts < 2) {
+		/* A single slow query must not kill the whole AT channel.
+		 * Read-only queries are safe to retry on the next cycle; the
+		 * channel is drained and marked owned so the caller simply
+		 * sees a failed query. Three consecutive timeouts escalate.
+		 */
+		t->consecutive_timeouts++;
+		reset_channel(&t->channel);
+		reset_channel(&t->notifications);
+		t->wait_mode = false;
+		json_object_array_del_idx(t->mode_events, 0,
+					  json_object_array_length(t->mode_events));
+		if (mark(t, "owned")) {
+			transport_poison(
+			    t, "Command timed out and transport state could not be recorded");
+		} else {
+			errorf(CELL_SYSTEM,
+			       "AT query timed out (%u/3); channel kept for retry",
+			       t->consecutive_timeouts);
+		}
+	} else {
+		t->consecutive_timeouts = 0;
+		transport_poison(t, pdu ? (submitted ? "AT response timed out while waiting "
+						       "for SMS confirmation; no replay"
+						     : "AT response timed out while waiting "
+						       "for SMS prompt; no replay")
+					: "AT response timed out; no command replay");
+	}
 bad:
 	t->wait_mode = false;
 	json_object_array_del_idx(t->mode_events, 0, json_object_array_length(t->mode_events));

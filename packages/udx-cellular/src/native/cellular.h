@@ -35,6 +35,7 @@ struct transport {
 	bool wait_mode;
 	J *mode_events;
 	double last_log;
+	unsigned consecutive_timeouts;
 };
 
 struct controller {
@@ -49,9 +50,6 @@ struct controller {
 	 * 低频重试，成功后清掉。 */
 	bool nr_events_pending;
 	double nr_events_last;
-	/* 掉线防抖计数：仅在 PDP 仍报告 active 且 SIM READY 时，
-	 * 针对瞬时未注册/未附着计数，避免小区重选瞬间误拆连接。 */
-	unsigned disconnect_strikes;
 	bool radio_restore_pending, restore_radio, restore_data;
 	char error[512], sms_instance[33], sms_active_request[33];
 	bool background, background_deferred;

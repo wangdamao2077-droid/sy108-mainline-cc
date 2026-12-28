@@ -1,0 +1,121 @@
+--- a/drivers/soc/sprd/modem/sipc_v2/sipc_wwan.c
++++ b/drivers/soc/sprd/modem/sipc_v2/sipc_wwan.c
+@@ -16,7 +16,9 @@
+ #define SIPC_AT_RINGS 32
+ #define SIPC_AT_MTU 2048
+ #define SIPC_AT_RX_SLOTS 4
++#define SIPC_AT_FAULT_RETRIES 8
+ 
++struct sipc_at;
+ struct sipc_at_session;
+ 
+ struct sipc_at_port {
+@@ -32,6 +34,7 @@
+ };
+ 
+ struct sipc_at_session {
++	struct sipc_at *at;
+ 	struct kref ref;
+ 	struct sbuf_mgr *sbuf;
+ 	struct device *parent;
+@@ -54,10 +57,12 @@
+ 	struct notifier_block notifier;
+ 	struct workqueue_struct *control_wq;
+ 	struct work_struct work;
++	struct delayed_work recover_work;
+ 	struct sipc_at_session *session;
+ 	u32 generation;
+ 	bool attempted;
+ 	bool removing;
++	unsigned int fault_retries;
+ };
+ 
+ static void sipc_at_session_release(struct kref *ref)
+@@ -308,13 +313,49 @@
+ 	}
+ }
+ 
++static void sipc_at_recover_work(struct work_struct *work)
++{
++	struct sipc_at *at =
++		container_of(work, struct sipc_at, recover_work.work);
++
++	queue_work(at->control_wq, &at->work);
++}
++
+ static void sipc_at_fault_work(struct work_struct *work)
+ {
+ 	struct sipc_at_session *s =
+ 		container_of(work, struct sipc_at_session, fault_work);
++	struct sipc_at *at = s->at;
++	unsigned int i;
+ 
+ 	dev_err(s->parent, "AT frontend stopped: %d\n", s->fault);
++	/* sbuf_session_cancel() only revokes this session's local dead flag:
++	 * it does not change the peer's SBUF generation or shared ring state.
++	 * Quiesce I/O workers and remove the ports, then recreate the session
++	 * on the same generation so a transient fault does not leave AT dead
++	 * until a cold boot.
++	 */
++	sipc_at_dead(s);
++	for (i = 0; i < ARRAY_SIZE(s->ports); i++)
++		sipc_at_quiesce(&s->ports[i]);
+ 	sipc_at_remove_ports(s);
++
++	/* Control and fault work share the ordered queue, so neither
++	 * sipc_at_work() nor at->session can race with this block.
++	 */
++	if (at->session == s) {
++		at->session = NULL;
++		at->attempted = false;
++		if (at->fault_retries < SIPC_AT_FAULT_RETRIES) {
++			at->fault_retries++;
++			mod_delayed_work(at->control_wq, &at->recover_work,
++					 msecs_to_jiffies(1000));
++		} else {
++			dev_err(at->dev,
++				"AT frontend recovery exhausted; power-cycle required\n");
++		}
++	}
++	kref_put(&s->ref, sipc_at_session_release);
+ }
+ 
+ /* Called on the ordered control queue, never from fault_work itself. */
+@@ -344,6 +385,7 @@
+ 	if (!s)
+ 		return ERR_PTR(-ENOMEM);
+ 	kref_init(&s->ref);
++	s->at = at;
+ 	s->sbuf = at->sbuf;
+ 	kref_get(&s->sbuf->ref);
+ 	s->parent = get_device(at->parent);
+@@ -401,6 +443,13 @@
+ 		sipc_at_drop_session(at->session);
+ 		at->session = NULL;
+ 	}
++	/* A real SBUF reset/READY gives the peer a fresh session: re-arm the
++	 * bounded fault-recovery budget and drop any pending retry.
++	 */
++	if (ret || (!at->removing && generation != at->generation)) {
++		cancel_delayed_work(&at->recover_work);
++		at->fault_retries = 0;
++	}
+ 	if (ret || at->removing) {
+ 		at->attempted = false;
+ 		return;
+@@ -472,6 +521,7 @@
+ 	if (!at->control_wq)
+ 		return -ENOMEM;
+ 	INIT_WORK(&at->work, sipc_at_work);
++	INIT_DELAYED_WORK(&at->recover_work, sipc_at_recover_work);
+ 	at->notifier.notifier_call = sipc_at_event;
+ 	ret = sbuf_create(SIPC_AT_DST, SIPC_AT_CHANNEL, SIPC_AT_RINGS,
+ 			  SIPC_AT_MTU, SIPC_AT_MTU);
+@@ -499,6 +549,7 @@
+ 
+ 	blocking_notifier_chain_unregister(&at->sbuf->events, &at->notifier);
+ 	WRITE_ONCE(at->removing, true);
++	cancel_delayed_work_sync(&at->recover_work);
+ 	queue_work(at->control_wq, &at->work);
+ 	flush_workqueue(at->control_wq);
+ 	destroy_workqueue(at->control_wq);

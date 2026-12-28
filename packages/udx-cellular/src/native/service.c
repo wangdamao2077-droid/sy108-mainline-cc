@@ -229,6 +229,7 @@ static void *worker(void *opaque)
 	struct control *shared = opaque;
 	struct controller *c = shared->controller;
 	double last = 0, next_connect = 0, next_reopen = 0;
+	double dead_since = 0, last_reboot_request = 0;
 	int exit_status = 0;
 	while (running) {
 		double now = mono();
@@ -326,6 +327,25 @@ static void *worker(void *opaque)
 			 */
 			next_reopen = 0;
 			controller_publish(c);
+		}
+		/* Last-resort recovery: a soft restart keeps the CP/SBUF generation
+		 * and cannot clear a wedged AT frontend. If AT stays unavailable for
+		 * 180s despite the kernel's bounded SIPC-AT rebuild and repeated
+		 * userland reopens, request a real hardware reboot (RTC trial reboot
+		 * + PMIC watchdog) back to Main via udx-runtime.
+		 */
+		if (c->transport.poisoned || c->transport.session_dead) {
+			if (!dead_since)
+				dead_since = now;
+		} else
+			dead_since = 0;
+		if (dead_since && now - dead_since >= 180 &&
+		    (!last_reboot_request || now - last_reboot_request >= 300)) {
+			const char *const argv[] = {"/usr/sbin/udx-runtime", "--reboot", "openwrt", NULL};
+			last_reboot_request = now;
+			dead_since = 0;
+			syslog(LOG_ERR, "udx-cellular: AT unavailable for 180s; requesting hardware reboot");
+			command_run(argv, NULL, 5000, 256, NULL);
 		}
 		delay_ms(200);
 	}
